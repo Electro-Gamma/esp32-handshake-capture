@@ -38,7 +38,8 @@ typedef struct {
 } Network;
 
 // Global variables
-Network networks[20];
+const int NETWORK_MAX = 64;
+Network networks[NETWORK_MAX];
 Network target;
 uint8_t* pcap_buffer = nullptr;
 size_t pcap_size = 0;
@@ -49,7 +50,7 @@ bool with_deauth = false;
 bool is_capturing = false;
 bool is_scanning = false;
 unsigned long last_scan = 0;
-const unsigned long SCAN_INTERVAL_MS = 15000; // background scan interval when idle
+const unsigned long SCAN_INTERVAL_MS = 5000; // background scan interval when idle
 
 WebServer server(80);
 const char* ap_ssid = "HandshakeCapture";
@@ -66,6 +67,9 @@ unsigned long led_last_toggle = 0;
 bool led_on = false;
 unsigned long celebrate_until = 0;
 uint8_t rainbow_offset = 0;
+bool led_flash_active = false;
+unsigned long led_flash_until = 0;
+uint32_t led_flash_color = 0;
 
 void scanNetworks();
 void listNetworks();
@@ -95,6 +99,7 @@ void setupLed();
 void updateLed();
 void startCelebration();
 void setLedColor(uint8_t r, uint8_t g, uint8_t b);
+void flashLed(uint32_t color, unsigned long duration_ms);
 uint32_t wheel(byte pos);
 
 void setup() {
@@ -217,7 +222,7 @@ void scanNetworks() {
   // Clear previous scan results
   memset(networks, 0, sizeof(networks));
 
-  for (int i = 0; i < min(n, 20); i++) {
+  for (int i = 0; i < min(n, NETWORK_MAX); i++) {
     String ssid = WiFi.SSID(i);
     
     // Handle hidden networks
@@ -244,6 +249,9 @@ void scanNetworks() {
   
   Serial.printf("Found %d networks\n", n);
   is_scanning = false;
+  if (!is_capturing) {
+    flashLed(rgb.Color(0, 64, 0), 150); // quick green blink on each scan
+  }
 }
 
 void listNetworks() {
@@ -251,7 +259,7 @@ void listNetworks() {
   Serial.println("ID | SSID             | BSSID           | CH | RSSI  | Encryption");
   Serial.println("---------------------------------------------------------------");
   
-  for (int i = 0; i < 20; i++) {
+  for (int i = 0; i < NETWORK_MAX; i++) {
     if (networks[i].ssid == "") continue;
     
     char bssidStr[18];
@@ -272,7 +280,7 @@ void selectTarget() {
   while (!Serial.available()) delay(100);
   int id = Serial.parseInt();
   
-  if (id >= 0 && id < 20 && networks[id].ssid != "") {
+  if (id >= 0 && id < NETWORK_MAX && networks[id].ssid != "") {
     target = networks[id];
     Serial.printf("\nSelected target: %s (%02X:%02X:%02X:%02X:%02X:%02X) on channel %d\n",
                  target.ssid.c_str(), target.bssid[0], target.bssid[1], 
@@ -518,7 +526,7 @@ void handleUI() {
     String(target.bssid[4], HEX) + ":" + String(target.bssid[5], HEX) + ")";
 
   String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<style>body{font-family:Arial;margin:16px;background:#0b1220;color:#e6e6e6;}h1,h2{color:#8deaff;}button{padding:10px 16px;margin:4px 0;border:0;border-radius:6px;background:#2d89ef;color:#fff;font-weight:600;}button.warn{background:#e67e22;}button.danger{background:#e74c3c;}section{margin-bottom:18px;padding:12px;border:1px solid #22304a;border-radius:8px;background:rgba(255,255,255,0.03);}code{background:#111826;padding:2px 6px;border-radius:4px;}ul{padding-left:18px;}li{margin:4px 0;}a{color:#8deaff;}</style>"
+    "<style>body{font-family:Arial;margin:16px;background:#0b1220;color:#e6e6e6;}h1,h2{color:#8deaff;}button{padding:10px 16px;margin:4px 0;border:0;border-radius:6px;background:#2d89ef;color:#fff;font-weight:600;}button.warn{background:#e67e22;}button.danger{background:#e74c3c;}section{margin-bottom:18px;padding:12px;border:1px solid #22304a;border-radius:8px;background:rgba(255,255,255,0.03);}code{background:#111826;padding:2px 6px;border-radius:4px;}ul{padding-left:18px;list-style:none;}li{margin:4px 0;}a{color:#8deaff;}</style>"
     "<script>async function act(url){const r=await fetch(url);const t=await r.text();alert(t);location.reload();}</script>"
     "</head><body>";
   html += "<h1>Handshake Capture</h1>";
@@ -538,8 +546,8 @@ void handleUI() {
   html += "<div>Files: <a href='/list'>View/Download</a></div>";
   html += "</section>";
 
-  html += "<section><h2>Networks (after Scan)</h2><ul>";
-  for (int i = 0; i < 20; i++) {
+  html += "<section><h2>Networks (auto scan)</h2><div style='max-height:70vh;overflow:auto;'><ul>";
+  for (int i = 0; i < NETWORK_MAX; i++) {
     if (networks[i].ssid == "") continue;
     char bssidStr[18];
     snprintf(bssidStr, sizeof(bssidStr), "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -550,7 +558,7 @@ void handleUI() {
       ", " + networks[i].encryption + ", " + bssidStr + ") "
       "<button onclick=\"act('/select?id=" + String(i) + "')\">Select</button></li>";
   }
-  html += "</ul></section>";
+  html += "</ul></div></section>";
 
   html += "<p><small>Use only on networks you own or have written permission to test.</small></p>";
   html += "</body></html>";
@@ -568,7 +576,7 @@ void handleSelect() {
     return;
   }
   int id = server.arg("id").toInt();
-  if (id >= 0 && id < 20 && networks[id].ssid != "") {
+  if (id >= 0 && id < NETWORK_MAX && networks[id].ssid != "") {
     target = networks[id];
     sendSimpleJson("target", target.ssid);
   } else {
@@ -619,6 +627,17 @@ void setupLed() {
 void updateLed() {
   unsigned long now = millis();
 
+  // Short flash override (e.g., after scan)
+  if (led_flash_active) {
+    if (now < led_flash_until) {
+      rgb.setPixelColor(0, led_flash_color);
+      rgb.show();
+      return;
+    } else {
+      led_flash_active = false;
+    }
+  }
+
   // Celebration: fast rainbow spin
   if (led_mode == LED_CELEBRATE) {
     if (now >= celebrate_until) {
@@ -657,6 +676,12 @@ void startCelebration() {
 void setLedColor(uint8_t r, uint8_t g, uint8_t b) {
   rgb.setPixelColor(0, rgb.Color(r, g, b));
   rgb.show();
+}
+
+void flashLed(uint32_t color, unsigned long duration_ms) {
+  led_flash_active = true;
+  led_flash_color = color;
+  led_flash_until = millis() + duration_ms;
 }
 
 uint32_t wheel(byte pos) {
