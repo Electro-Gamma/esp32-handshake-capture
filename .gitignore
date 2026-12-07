@@ -1,0 +1,9 @@
+.pio/
+.vscode/
+*.bin
+*.elf
+*.map
+*.zip
+*.log
+*.tmp
+*.DS_Store

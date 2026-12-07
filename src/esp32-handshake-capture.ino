@@ -3,6 +3,7 @@
 #include "esp_wifi.h"
 #include <SPIFFS.h>
 #include <WebServer.h>
+#include <Adafruit_NeoPixel.h>
 
 // Bypass ESP32 frame sanity check
 extern "C" int ieee80211_raw_frame_sanity_check(int32_t arg, int32_t arg2, int32_t arg3) {
@@ -37,7 +38,8 @@ typedef struct {
 } Network;
 
 // Global variables
-Network networks[20];
+const int NETWORK_MAX = 64;
+Network networks[NETWORK_MAX];
 Network target;
 uint8_t* pcap_buffer = nullptr;
 size_t pcap_size = 0;
@@ -46,10 +48,28 @@ bool beacon_captured = false;
 uint8_t eapol_count = 0;
 bool with_deauth = false;
 bool is_capturing = false;
+bool is_scanning = false;
+unsigned long last_scan = 0;
+const unsigned long SCAN_INTERVAL_MS = 5000; // background scan interval when idle
 
 WebServer server(80);
 const char* ap_ssid = "HandshakeCapture";
 const char* ap_password = "capture123";
+
+// On-board RGB (Lonely Binary ESP32-S3: addressable LED on IO48)
+const int LED_PIN = 48;
+const int LED_COUNT = 1;
+Adafruit_NeoPixel rgb(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+enum LedMode { LED_IDLE, LED_CAPTURE, LED_CELEBRATE };
+LedMode led_mode = LED_IDLE;
+unsigned long led_last_toggle = 0;
+bool led_on = false;
+unsigned long celebrate_until = 0;
+uint8_t rainbow_offset = 0;
+bool led_flash_active = false;
+unsigned long led_flash_until = 0;
+uint32_t led_flash_color = 0;
 
 void scanNetworks();
 void listNetworks();
@@ -65,10 +85,28 @@ void startWebServer();
 void handleRoot();
 void handleDownload();
 void handleListFiles();
+void handleUI();
+void handleScan();
+void handleSelect();
+void handleStart();
+void handleStop();
+void handleStatus();
+void sendSimpleJson(const String& key, const String& value, int code = 200);
+void sendError(const String& msg, int code = 400);
+void handleRestart();
 void printHelp();
+void setupLed();
+void updateLed();
+void startCelebration();
+void setLedColor(uint8_t r, uint8_t g, uint8_t b);
+void flashLed(uint32_t color, unsigned long duration_ms);
+uint32_t wheel(byte pos);
 
 void setup() {
   Serial.begin(115200);
+  
+  setupLed();
+  scanNetworks(); // initial scan
   
   // Initialize SPIFFS
   if (!SPIFFS.begin(true)) {
@@ -96,6 +134,12 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  updateLed();
+  
+  // Background auto-scan when idle
+  if (!is_capturing && !is_scanning && millis() - last_scan > SCAN_INTERVAL_MS) {
+    scanNetworks();
+  }
   
   if (Serial.available()) {
     String input = Serial.readStringUntil('\n');
@@ -160,21 +204,25 @@ void printHelp() {
 }
 
 void scanNetworks() {
+  if (is_capturing) return; // avoid interrupting capture
+  is_scanning = true;
+  last_scan = millis();
   Serial.println("\nScanning networks...");
   WiFi.scanDelete();
   
   // Perform the scan using the same method as network_scan.cpp
   int n = WiFi.scanNetworks(false, true); // Async scan, hidden networks
   
-  if (n == 0) {
-    Serial.println("No networks found");
+  if (n <= 0) {
+    Serial.println(n == 0 ? "No networks found" : "Scan error");
+    is_scanning = false;
     return;
   }
 
   // Clear previous scan results
   memset(networks, 0, sizeof(networks));
 
-  for (int i = 0; i < min(n, 20); i++) {
+  for (int i = 0; i < min(n, NETWORK_MAX); i++) {
     String ssid = WiFi.SSID(i);
     
     // Handle hidden networks
@@ -200,6 +248,10 @@ void scanNetworks() {
   }
   
   Serial.printf("Found %d networks\n", n);
+  is_scanning = false;
+  if (!is_capturing) {
+    flashLed(rgb.Color(0, 64, 0), 150); // quick green blink on each scan
+  }
 }
 
 void listNetworks() {
@@ -207,7 +259,7 @@ void listNetworks() {
   Serial.println("ID | SSID             | BSSID           | CH | RSSI  | Encryption");
   Serial.println("---------------------------------------------------------------");
   
-  for (int i = 0; i < 20; i++) {
+  for (int i = 0; i < NETWORK_MAX; i++) {
     if (networks[i].ssid == "") continue;
     
     char bssidStr[18];
@@ -228,7 +280,7 @@ void selectTarget() {
   while (!Serial.available()) delay(100);
   int id = Serial.parseInt();
   
-  if (id >= 0 && id < 20 && networks[id].ssid != "") {
+  if (id >= 0 && id < NETWORK_MAX && networks[id].ssid != "") {
     target = networks[id];
     Serial.printf("\nSelected target: %s (%02X:%02X:%02X:%02X:%02X:%02X) on channel %d\n",
                  target.ssid.c_str(), target.bssid[0], target.bssid[1], 
@@ -259,6 +311,7 @@ void startCapture(bool deauth) {
   eapol_count = 0;
   with_deauth = deauth;
   is_capturing = true;
+  led_mode = LED_CAPTURE;
   
   // Set to target channel
   esp_wifi_set_channel(target.ch, WIFI_SECOND_CHAN_NONE);
@@ -277,6 +330,12 @@ void stopCapture() {
   }
 
   is_capturing = false;
+  if (handshake_captured) {
+    startCelebration();
+  } else {
+    led_mode = LED_IDLE;
+    setLedColor(0, 0, 0);
+  }
 }
 
 void saveHandshake() {
@@ -399,8 +458,15 @@ void sendDeauth() {
 
 void startWebServer() {
   server.on("/", handleRoot);
+  server.on("/ui", handleUI);
   server.on("/download", handleDownload);
   server.on("/list", handleListFiles);
+  server.on("/scan", handleScan);
+  server.on("/select", handleSelect);
+  server.on("/start", handleStart);
+  server.on("/stop", handleStop);
+  server.on("/status", handleStatus);
+  server.on("/restart", handleRestart);
   server.begin();
 }
 
@@ -451,4 +517,182 @@ void handleDownload() {
   server.sendHeader("Content-Disposition", "attachment; filename=" + filename.substring(filename.lastIndexOf('/')+1));
   server.streamFile(file, "application/octet-stream");
   file.close();
+}
+
+void handleUI() {
+  String targetStr = target.ssid == "" ? "None" : target.ssid + " (" +
+    String(target.bssid[0], HEX) + ":" + String(target.bssid[1], HEX) + ":" +
+    String(target.bssid[2], HEX) + ":" + String(target.bssid[3], HEX) + ":" +
+    String(target.bssid[4], HEX) + ":" + String(target.bssid[5], HEX) + ")";
+
+  String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<style>body{font-family:Arial;margin:16px;background:#0b1220;color:#e6e6e6;}h1,h2{color:#8deaff;}button{padding:10px 16px;margin:4px 0;border:0;border-radius:6px;background:#2d89ef;color:#fff;font-weight:600;}button.warn{background:#e67e22;}button.danger{background:#e74c3c;}section{margin-bottom:18px;padding:12px;border:1px solid #22304a;border-radius:8px;background:rgba(255,255,255,0.03);}code{background:#111826;padding:2px 6px;border-radius:4px;}ul{padding-left:18px;list-style:none;}li{margin:4px 0;}a{color:#8deaff;}</style>"
+    "<script>async function act(url){const r=await fetch(url);const t=await r.text();alert(t);location.reload();}</script>"
+    "</head><body>";
+  html += "<h1>Handshake Capture</h1>";
+
+  html += "<section><h2>Controls</h2>"
+          "<button onclick=\"act('/start?deauth=1')\">Start Capture (deauth)</button><br>"
+          "<button onclick=\"act('/start?deauth=0')\">Start Capture (passive)</button><br>"
+          "<button class='warn' onclick=\"act('/stop')\">Stop Capture</button><br>"
+          "<button class='danger' onclick=\"act('/restart')\">Restart ESP</button>"
+          "</section>";
+
+  html += "<section><h2>Status</h2>";
+  html += "<div>Capturing: " + String(is_capturing ? "Yes" : "No") + "</div>";
+  html += "<div>Handshake frames: " + String(eapol_count) + "/4</div>";
+  html += "<div>Auto-scan: every " + String(SCAN_INTERVAL_MS / 1000) + "s when idle</div>";
+  html += "<div>Target: " + targetStr + "</div>";
+  html += "<div>Files: <a href='/list'>View/Download</a></div>";
+  html += "</section>";
+
+  html += "<section><h2>Networks (auto scan)</h2><div style='max-height:70vh;overflow:auto;'><ul>";
+  for (int i = 0; i < NETWORK_MAX; i++) {
+    if (networks[i].ssid == "") continue;
+    char bssidStr[18];
+    snprintf(bssidStr, sizeof(bssidStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+             networks[i].bssid[0], networks[i].bssid[1], networks[i].bssid[2],
+             networks[i].bssid[3], networks[i].bssid[4], networks[i].bssid[5]);
+    html += "<li><b>" + String(i) + ".</b> " + networks[i].ssid +
+      " (CH " + String(networks[i].ch) + ", RSSI " + String(networks[i].rssi) +
+      ", " + networks[i].encryption + ", " + bssidStr + ") "
+      "<button onclick=\"act('/select?id=" + String(i) + "')\">Select</button></li>";
+  }
+  html += "</ul></div></section>";
+
+  html += "<p><small>Use only on networks you own or have written permission to test.</small></p>";
+  html += "</body></html>";
+  server.send(200, "text/html", html);
+}
+
+void handleScan() {
+  scanNetworks();
+  sendSimpleJson("result", "scan_complete");
+}
+
+void handleSelect() {
+  if (!server.hasArg("id")) {
+    sendError("Missing id");
+    return;
+  }
+  int id = server.arg("id").toInt();
+  if (id >= 0 && id < NETWORK_MAX && networks[id].ssid != "") {
+    target = networks[id];
+    sendSimpleJson("target", target.ssid);
+  } else {
+    sendError("Invalid id");
+  }
+}
+
+void handleStart() {
+  bool deauth = server.hasArg("deauth") && server.arg("deauth") != "0";
+  startCapture(deauth);
+  sendSimpleJson("capture", "started");
+}
+
+void handleStop() {
+  stopCapture();
+  sendSimpleJson("capture", "stopped");
+}
+
+void handleStatus() {
+  String json = "{";
+  json += "\"capturing\":" + String(is_capturing ? "true" : "false") + ",";
+  json += "\"handshake_frames\":" + String(eapol_count) + ",";
+  json += "\"target\":\"" + target.ssid + "\"";
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void sendSimpleJson(const String& key, const String& value, int code) {
+  server.send(code, "application/json", "{\"" + key + "\":\"" + value + "\"}");
+}
+
+void sendError(const String& msg, int code) {
+  sendSimpleJson("error", msg, code);
+}
+
+void handleRestart() {
+  server.send(200, "application/json", "{\"restart\":\"now\"}");
+  delay(250);
+  ESP.restart();
+}
+
+void setupLed() {
+  rgb.begin();
+  rgb.setBrightness(64); // moderate brightness
+  rgb.show();            // clear
+}
+
+void updateLed() {
+  unsigned long now = millis();
+
+  // Short flash override (e.g., after scan)
+  if (led_flash_active) {
+    if (now < led_flash_until) {
+      rgb.setPixelColor(0, led_flash_color);
+      rgb.show();
+      return;
+    } else {
+      led_flash_active = false;
+    }
+  }
+
+  // Celebration: fast rainbow spin
+  if (led_mode == LED_CELEBRATE) {
+    if (now >= celebrate_until) {
+      led_mode = LED_IDLE;
+      setLedColor(0, 0, 0);
+      return;
+    }
+    rainbow_offset++;
+    rgb.setPixelColor(0, wheel(rainbow_offset));
+    rgb.show();
+    return;
+  }
+
+  // Capture blinking: pulse teal-ish
+  if (led_mode == LED_CAPTURE && is_capturing) {
+    if (now - led_last_toggle > 250) {
+      led_last_toggle = now;
+      led_on = !led_on;
+      if (led_on) setLedColor(0, 64, 48);
+      else setLedColor(0, 0, 0);
+    }
+    return;
+  }
+
+  // Idle: dim amber to show alive
+  if (led_mode == LED_IDLE) {
+    setLedColor(24, 4, 0);
+  }
+}
+
+void startCelebration() {
+  celebrate_until = millis() + 10000; // 10 seconds
+  led_mode = LED_CELEBRATE;
+}
+
+void setLedColor(uint8_t r, uint8_t g, uint8_t b) {
+  rgb.setPixelColor(0, rgb.Color(r, g, b));
+  rgb.show();
+}
+
+void flashLed(uint32_t color, unsigned long duration_ms) {
+  led_flash_active = true;
+  led_flash_color = color;
+  led_flash_until = millis() + duration_ms;
+}
+
+uint32_t wheel(byte pos) {
+  pos = 255 - pos;
+  if(pos < 85) {
+    return rgb.Color(255 - pos * 3, 0, pos * 3);
+  }
+  if(pos < 170) {
+    pos -= 85;
+    return rgb.Color(0, pos * 3, 255 - pos * 3);
+  }
+  pos -= 170;
+  return rgb.Color(pos * 3, 255 - pos * 3, 0);
 }
